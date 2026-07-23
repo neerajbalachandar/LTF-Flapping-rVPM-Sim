@@ -1,5 +1,3 @@
-# rVPM based Simulation codes for Flapping Wings: LTF
-The flowunsteady rVPM model source codes, are redefined for capturing the aerodynamic forces from a flapping wing precisely. This also involves modelling the flow around and trailing the wing. Accurate capture of LEVs and TEVs require new definitions in VLM and VPM methods. The data of flapping wing captured using High-speed cameras in-house are used for the pseudo-two-way FSI simulations. This simulation is run in variable fidelities and validated. This is part of the Learn-To-Fly (LTF) project funded by the DRDO.
+# High-Fidelity Unsteady rVPM and Surface Reconstruction for Deformable Flapping-Wing Aerodynamics
 
-Eg. Well-defined modular code for the flapping of a dragonfly, a mid-fidelity simulation. 
-The simulation took 4 hrs for running 1500 steps in a 12-core CPU intel-i5 64bit.
+This research vertical, under the Learn-To-Fly (LTF) initiative, advances unsteady reformulated Vortex Particle Methods (rVPM) and Vortex Lattice Methods (VLM) to precisely capture Leading-Edge Vortices (LEVs), Trailing-Edge Vortices (TEVs), and estimate the aerodynamic forces generated. By integrating in-house, high-speed experimental videometry, the project develops pseudo-two-way Fluid-Structure Interaction (FSI) simulations across variable fidelities. The redefined computational framework enables the exact reconstruction of dynamic wing surfaces and the precise quantification of aerodynamic forces in complex, deformable flapping flights.
