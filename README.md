@@ -1,3 +1,1 @@
-# High-Fidelity Unsteady rVPM and Surface Reconstruction for Deformable Flapping-Wing Aerodynamics
 
-This research vertical, under the Learn-To-Fly (LTF) initiative, advances unsteady reformulated Vortex Particle Methods (rVPM) and Vortex Lattice Methods (VLM) to precisely capture Leading-Edge Vortices (LEVs), Trailing-Edge Vortices (TEVs), and estimate the aerodynamic forces generated. By integrating in-house, high-speed experimental videometry, the project develops pseudo-two-way Fluid-Structure Interaction (FSI) simulations across variable fidelities. The redefined computational framework enables the exact reconstruction of dynamic wing surfaces and the precise quantification of aerodynamic forces in complex, deformable flapping flights.
