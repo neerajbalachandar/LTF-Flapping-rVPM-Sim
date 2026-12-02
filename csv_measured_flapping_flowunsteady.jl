@@ -3,13 +3,21 @@
 # =============================================================================
 # One-file implementation.  No sinusoidal flapping law is used.
 #
-# INPUT CSV FORMAT (as in frame_000027_0.csv supplied with this request):
-#   X, Y, Z, ..., sigma, ...
-#   sigma > 0 : valid reconstructed wing-surface point
-#   sigma < 0 : invalid/padded point
-#   U, V, W   : not assumed to be surface velocities; the VLM mesh velocity is
-#               computed by FLOWUnsteady from the measured geometry change
-#               between consecutive frames.
+# INPUT CSV FORMAT: VIC-3D stereo-DIC export, one file per camera frame
+#   X, Y, Z : REFERENCE (undeformed) coordinates of each DIC subset [mm].
+#             These are identical in every frame -- they do NOT move.
+#   U, V, W : displacement of that subset from the reference [mm].
+#   CURRENT position in a frame = (X+U, Y+V, Z+W).   <-- used by this script
+#   sigma   : VIC match confidence [px]; sigma < 0 -> subset not correlated
+#   x, y    : subset centre in the reference image [px]; same grid every frame,
+#             so row i is the SAME material point in every CSV.
+#
+# Kinematics are tracked in a Lagrangian way: span strips and their LE/TE point
+# bands are chosen once on the reference shape, then the current positions of
+# those same material points are read in every frame. The VLM lattice therefore
+# follows the measured flapping, bending and twist without stations sliding
+# along the span as the wing folds. FLOWUnsteady differentiates the moving
+# lattice between frames to get the surface kinematic velocity.
 #
 # Coordinate convention inferred from the supplied sample:
 #   CSV X -> FLOWVLM spanwise y
@@ -26,6 +34,15 @@
 #   chord line. Arbitrary chordwise camber/curvature in the point cloud is not
 #   represented exactly by the standard Wing class; that would require a
 #   custom multi-chordwise surface/VLM implementation.
+#
+#   A vlm.Wing places each chord at a fixed spanwise y of its own frame, so a
+#   single wing cannot represent large flapping (stations pile up as the outer
+#   wing approaches vertical). The wing is therefore split at the root into a
+#   left and a right vlm.Wing that share the root chord. Each half's frame is
+#   re-fitted every frame (x along the root chord, y along that half's mean
+#   span line), so only the bending RELATIVE to that line has to stay below
+#   ~90 deg. The two root trailing vortices coincide and net to the circulation
+#   difference, as for a continuous wing.
 #
 # The custom geometry update is called through the KinematicManeuver angle
 # callback. FLOWUnsteady calls this callback before its VLM solve at every
@@ -91,6 +108,53 @@ const LAST_FRAME_ID  = 3435
 # This value determines the physical simulation time and all derived velocities.
 const CAMERA_FPS = 1000.0
 
+# Use every Nth frame (1 = every frame). dt = FRAME_STRIDE / CAMERA_FPS.
+const FRAME_STRIDE = 1
+
+# ---- Simulate only the beginning of the record (the motion is periodic) ----
+# Fraction of the CSV record, counted from FIRST_FRAME_ID, that is loaded and
+# simulated. Only these frames are read from disk.
+const SIM_FRACTION = 0.35
+# Absolute override: simulate this many frames instead (nothing = use SIM_FRACTION).
+const SIM_MAX_FRAMES = nothing
+# Estimate the flapping period from the wing-tip height (autocorrelation) and
+# shorten the run to a whole number of flapping cycles.
+const TRIM_TO_WHOLE_CYCLES = true
+
+# Rotate the measured data about Z so the tip-to-tip axis of the reference
+# planform lies along CSV X. The VIC-3D export has the span ~9 deg off X.
+const ALIGN_SPAN_AXIS = true
+
+# Span position of the wing root / body centreline [mm, CSV units after
+# alignment]. The wing is split here into left and right half-wings, each with
+# its own coordinate frame that follows that half's flapping.
+const ROOT_SPAN_POSITION = 0.0
+
+# Gap filling for DIC dropouts (e.g. wingtip lost at the top of the stroke):
+# minimum points in each station's local fit, and the span distance [mm] above
+# which a bridged gap is listed in the quality report (does not stop the run).
+const FIT_MIN_POINTS = 12
+const MAX_FILL_REACH_MM = 60.0
+
+# Minimum spacing between neighbouring stations in a half-wing's own frame
+# (fraction of the nominal spacing). Out-of-order stations are corrected by the
+# smallest amount needed; frames needing more than REPORT_ORDER_FIX_MM are
+# listed in the quality report (they do NOT stop the run).
+const MIN_STATION_GAP_FRACTION = 0.25
+const REPORT_ORDER_FIX_MM = 5.0
+
+# Temporal de-spiking of station positions: running-median window [frames] and
+# the deviation [mm] above which a station is treated as a one-frame glitch.
+const DESPIKE_WINDOW = 5
+const DESPIKE_MM = 3.0
+
+# A subset is part of the tracked wing if it is valid in at least this
+# fraction of the loaded frames.
+const MATERIAL_VALID_FRACTION = 0.5
+
+# Write the extracted LE/TE curves of every frame to a CSV for checking.
+const SAVE_EDGE_DIAGNOSTICS = true
+
 # Coordinate calibration. The supplied sample is approximately 330 mm span,
 # so millimetres -> metres is a reasonable initial assumption.
 const COORD_SCALE = 1.0e-3
@@ -101,7 +165,7 @@ const Z_SIGN       =  1.0   # FLOWVLM +z = +CSV Z
 # Spanwise VLM resolution. 100 stations means 99 spanwise horseshoe panels.
 const N_SPAN_STATIONS = 100
 const EDGE_QUANTILE   = 0.05
-const MIN_POINTS_PER_STATION = 20
+const MIN_POINTS_PER_STATION = 5    # error if a span strip has fewer reference points
 const SAVE_EVERY_N_STEPS = 1
 
 # Freestream and fluid properties
@@ -138,84 +202,371 @@ const FDOM_EVERY_N_STEPS = 10
 # CSV READING AND WING-SURFACE REDUCTION
 # =============================================================================
 
-"Return a named numeric CSV column, allowing whitespace around header names."
+"""
+Return a named numeric CSV column, allowing whitespace/quotes around header names.
+Matching is case-sensitive first, because VIC-3D uses both `X` (mm) and `x` (px).
+"""
 function csv_numeric_column(table, requested_name::AbstractString, filepath::AbstractString)
     names = collect(propertynames(table))
-    idx = findfirst(n -> lowercase(strip(replace(string(n), "\"" => ""))) ==
-                         lowercase(requested_name), names)
+    clean(n) = strip(replace(string(n), "\"" => ""))
+    idx = findfirst(n -> clean(n) == requested_name, names)
+    idx === nothing && (idx = findfirst(n -> lowercase(clean(n)) == lowercase(requested_name), names))
     idx === nothing && error("CSV '$filepath' is missing required column '$requested_name'. " *
                               "Found columns: $(join(string.(names), ", "))")
     return Float64.(getproperty(table, names[idx]))
 end
 
-"Read one CSV frame and reduce its 3-D surface point cloud to LE/TE curves."
-function extract_wing_edges(filepath::AbstractString; frame_id::Int=0)
+"Read one VIC-3D CSV frame: reference coordinates, displacements, validity, pixel grid."
+function read_dic_frame(filepath::AbstractString)
     table = CSV.File(filepath; stripwhitespace=true)
+    col(name) = csv_numeric_column(table, name, filepath)
+    X, Y, Z = col("X"), col("Y"), col("Z")
+    U, V, W = col("U"), col("V"), col("W")
+    sigma   = col("sigma")
+    px, py  = col("x"), col("y")
+    valid = (sigma .> 0.0) .& isfinite.(X) .& isfinite.(Y) .& isfinite.(Z) .&
+            isfinite.(U) .& isfinite.(V) .& isfinite.(W)
+    return (X=X, Y=Y, Z=Z, U=U, V=V, W=W, valid=valid, px=px, py=py)
+end
 
-    X     = csv_numeric_column(table, "X", filepath)
-    Y     = csv_numeric_column(table, "Y", filepath)
-    Z     = csv_numeric_column(table, "Z", filepath)
-    sigma = csv_numeric_column(table, "sigma", filepath)
+"""
+Rows whose reference XYZ is VIC-3D's constant fill value for subsets outside the
+wing (the same triple repeated thousands of times, e.g. 159.174,-941.569,2210.54).
+"""
+function fill_value_rows(fr)
+    counts = Dict{NTuple{3,Float64},Int}()
+    for i in eachindex(fr.X)
+        key = (fr.X[i], fr.Y[i], fr.Z[i])
+        counts[key] = get(counts, key, 0) + 1
+    end
+    fills = Set(k for (k, c) in counts if c > 50)
+    return [(fr.X[i], fr.Y[i], fr.Z[i]) in fills for i in eachindex(fr.X)]
+end
 
-    # The supplied data uses sigma=-1 for padded/invalid points and sigma>0
-    # for reconstructed points on the wing surface.
-    valid = (sigma .> 0.0) .& isfinite.(X) .& isfinite.(Y) .& isfinite.(Z)
-    count(valid) >= 100 || error("Frame $frame_id has only $(count(valid)) valid surface points: $filepath")
+"Centred running median with window `w` (shrinks at the ends)."
+function running_median(v::AbstractVector{Float64}, w::Int)
+    nv = length(v); h = w ÷ 2
+    return [median(view(v, max(1, i - h):min(nv, i + h))) for i in 1:nv]
+end
 
-    # Map measured coordinates into FLOWVLM's conventional axes:
-    # x = chord, y = span, z = out-of-plane displacement.
-    span  = SPAN_SIGN  .* COORD_SCALE .* X[valid]
-    chord = CHORD_SIGN .* COORD_SCALE .* Y[valid]
-    z     = Z_SIGN     .* COORD_SCALE .* Z[valid]
-
-    smin, smax = extrema(span)
-    span_width = smax - smin
-    span_width > 1.0e-8 || error("Frame $frame_id has negligible span extent.")
-
-    stations = collect(range(smin, smax; length=N_SPAN_STATIONS))
-    ds = stations[2] - stations[1]
-    bin_radius = 0.65 * ds
-
-    x_le = Vector{Float64}(undef, N_SPAN_STATIONS)
-    z_le = Vector{Float64}(undef, N_SPAN_STATIONS)
-    x_te = Vector{Float64}(undef, N_SPAN_STATIONS)
-    z_te = Vector{Float64}(undef, N_SPAN_STATIONS)
-
-    for j in eachindex(stations)
-        s = stations[j]
-        ids = findall(abs.(span .- s) .<= bin_radius)
-
-        # Wing tips contain fewer points. Use the nearest available surface
-        # points there rather than creating an empty/ill-conditioned strip.
-        if length(ids) < MIN_POINTS_PER_STATION
-            n_take = min(MIN_POINTS_PER_STATION, length(span))
-            ids = partialsortperm(abs.(span .- s), 1:n_take)
+"""
+Weighted least-squares fit z of y subject to z[i+1] - z[i] >= gap
+(pool-adjacent-violators on y - gap*i). A large weight pins a value.
+"""
+function pav_min_gap(y::Vector{Float64}, w::Vector{Float64}, gap::Float64)
+    n = length(y)
+    yp = y .- gap .* (0:n-1)
+    mval = Float64[]; wsum = Float64[]; cnt = Int[]
+    for i in 1:n
+        push!(mval, yp[i]); push!(wsum, w[i]); push!(cnt, 1)
+        while length(mval) > 1 && mval[end-1] > mval[end]
+            m2, w2, c2 = pop!(mval), pop!(wsum), pop!(cnt)
+            m1, w1, c1 = pop!(mval), pop!(wsum), pop!(cnt)
+            push!(mval, (m1 * w1 + m2 * w2) / (w1 + w2)); push!(wsum, w1 + w2); push!(cnt, c1 + c2)
         end
-        length(ids) >= 5 || error("Insufficient points near span station $j in frame $frame_id")
+    end
+    z = reduce(vcat, [fill(mval[b], cnt[b]) for b in eachindex(mval)])
+    return z .+ gap .* (0:n-1)
+end
 
-        c_local = chord[ids]
-        z_local = z[ids]
-        q_le = quantile(c_local, EDGE_QUANTILE)
-        q_te = quantile(c_local, 1.0 - EDGE_QUANTILE)
-        i_le = findall(c_local .<= q_le)
-        i_te = findall(c_local .>= q_te)
-        isempty(i_le) && (i_le = [argmin(c_local)])
-        isempty(i_te) && (i_te = [argmax(c_local)])
+"""
+Load every frame and reduce it to LE/TE curves of a fixed set of material strips.
 
-        # Robust edge estimates from the extreme chordwise point bands.
-        x_le[j] = median(c_local[i_le])
-        z_le[j] = median(z_local[i_le])
-        x_te[j] = median(c_local[i_te])
-        z_te[j] = median(z_local[i_te])
+1. Reference shape = X,Y,Z (identical in all frames; verified below).
+2. Current shape of frame k = X+U, Y+V, Z+W.
+3. Span strips and their LE/TE point bands are chosen ONCE on the reference
+   shape; every frame then uses the current positions of those same points.
+"""
+function load_measured_kinematics(frame_files::Vector{String}, frame_ids::Vector{Int}; dt::Float64)
+    nf = length(frame_files)
+    ref = read_dic_frame(frame_files[1])
+    npts = length(ref.X)
+
+    cand = findall(.!fill_value_rows(ref) .& isfinite.(ref.X) .& isfinite.(ref.Y) .& isfinite.(ref.Z))
+    nc = length(cand)
+    nc >= 100 || error("Only $nc candidate wing subsets found in $(frame_files[1]).")
+
+    # Current coordinates of every candidate subset in every frame (raw CSV axes, mm).
+    cx = Matrix{Float32}(undef, nc, nf)
+    cy = similar(cx)
+    cz = similar(cx)
+    valid = falses(nc, nf)
+
+    for k in 1:nf
+        fr = k == 1 ? ref : read_dic_frame(frame_files[k])
+        length(fr.X) == npts || error("Frame $(frame_ids[k]) has $(length(fr.X)) rows; expected $npts.")
+        (fr.px == ref.px && fr.py == ref.py) || error(
+            "Frame $(frame_ids[k]) uses a different DIC subset grid; rows are not the same material points.")
+
+        v = fr.valid[cand]
+        both = v .& ref.valid[cand]
+        if any(both)
+            dref = maximum(max.(abs.(fr.X[cand][both] .- ref.X[cand][both]),
+                                abs.(fr.Y[cand][both] .- ref.Y[cand][both]),
+                                abs.(fr.Z[cand][both] .- ref.Z[cand][both])))
+            dref < 1.0e-6 || error(
+                "X,Y,Z differ between frames $(frame_ids[1]) and $(frame_ids[k]) (max $(dref) mm). " *
+                "This script expects VIC-3D's convention: X,Y,Z = reference, U,V,W = displacement. " *
+                "If your export already contains current coordinates, do not add U,V,W.")
+        end
+
+        valid[:, k] .= v
+        cx[:, k] .= Float32.(fr.X[cand] .+ fr.U[cand])
+        cy[:, k] .= Float32.(fr.Y[cand] .+ fr.V[cand])
+        cz[:, k] .= Float32.(fr.Z[cand] .+ fr.W[cand])
+
+        if k == 1 || k % 100 == 0 || k == nf
+            @printf("  Read frame %d (%d / %d): %d valid wing subsets\n", frame_ids[k], k, nf, count(v))
+        end
     end
 
-    chord_projection = x_te .- x_le
-    all(chord_projection .> 1.0e-6) || error(
-        "Frame $frame_id has reversed/degenerate chord orientation. " *
-        "Check CHORD_SIGN and the CSV coordinate convention."
-    )
+    # Material point set: subsets that are valid in most frames.
+    frac = vec(sum(valid; dims=2)) ./ nf
+    mat = findall(frac .>= MATERIAL_VALID_FRACTION)
+    length(mat) >= 100 || error("Only $(length(mat)) subsets are valid in >= $(MATERIAL_VALID_FRACTION) of frames.")
+    Xr, Yr, Zr = ref.X[cand[mat]], ref.Y[cand[mat]], ref.Z[cand[mat]]
+    cx, cy, cz, valid = cx[mat, :], cy[mat, :], cz[mat, :], valid[mat, :]
 
-    return (span=stations, xle=x_le, zle=z_le, xte=x_te, zte=z_te)
+    # Optional in-plane alignment: principal axis of the reference planform -> X.
+    theta = 0.0
+    if ALIGN_SPAN_AXIS
+        A = hcat(Xr .- mean(Xr), Yr .- mean(Yr))
+        E = eigen(Symmetric(A' * A))
+        v1 = E.vectors[:, argmax(E.values)]
+        v1[1] < 0 && (v1 = -v1)
+        theta = atan(v1[2], v1[1])
+    end
+    ct, st = cos(theta), sin(theta)
+    to_vlm(X, Y, Z) = (SPAN_SIGN  .* COORD_SCALE .* ( ct .* X .+ st .* Y),   # span  (y)
+                       CHORD_SIGN .* COORD_SCALE .* (-st .* X .+ ct .* Y),   # chord (x)
+                       Z_SIGN     .* COORD_SCALE .* Z)                       # z
+
+    # Strips on the reference shape (material coordinates).
+    sref, cref, _ = to_vlm(Xr, Yr, Zr)
+    smin, smax = extrema(sref)
+    inset = 0.005 * (smax - smin)
+    stations = collect(range(smin + inset, smax - inset; length=N_SPAN_STATIONS))
+    ds = stations[2] - stations[1]
+
+    # Disjoint strips: every material point belongs to exactly ONE station (its
+    # nearest). Used for the LE/TE point bands.
+    owner  = clamp.(round.(Int, (sref .- stations[1]) ./ ds) .+ 1, 1, N_SPAN_STATIONS)
+    strips = Vector{Vector{Int}}(undef, N_SPAN_STATIONS)
+    nband  = Vector{Int}(undef, N_SPAN_STATIONS)
+    cmid   = zeros(N_SPAN_STATIONS)   # reference mid-chord position of each strip
+    cle    = zeros(N_SPAN_STATIONS)   # reference LE chord position (material)
+    cte    = zeros(N_SPAN_STATIONS)   # reference TE chord position (material)
+    nbrs   = Vector{Vector{Int}}(undef, N_SPAN_STATIONS)   # all points, nearest-in-span first
+    for j in eachindex(stations)
+        ids = findall(owner .== j)
+        length(ids) >= MIN_POINTS_PER_STATION || error(
+            "Span station $j has only $(length(ids)) reference points (< MIN_POINTS_PER_STATION = " *
+            "$(MIN_POINTS_PER_STATION)). Reduce N_SPAN_STATIONS.")
+        strips[j] = ids[sortperm(cref[ids])]          # LE first (smallest FLOWVLM x)
+        nband[j]  = max(3, ceil(Int, EDGE_QUANTILE * length(ids)))
+        cmid[j]   = median(cref[ids])
+        cle[j]    = median(cref[strips[j][1:nband[j]]])
+        cte[j]    = median(cref[strips[j][end-nband[j]+1:end]])
+        nbrs[j]   = sortperm(abs.(sref .- stations[j]))
+    end
+
+    # Root station: the station closest to the reference span centre. Both
+    # half-wings share it.
+    j0 = argmin(abs.(stations .- SPAN_SIGN * COORD_SCALE * ROOT_SPAN_POSITION))
+    (3 <= j0 <= N_SPAN_STATIONS - 2) || error("Root station $j0 is too close to a wing tip; check ROOT_SPAN_POSITION.")
+
+    @printf("  Material subsets tracked: %d   span-axis rotation: %.2f deg\n", length(mat), rad2deg(theta))
+    @printf("  Strip size: %d-%d points; LE/TE band: %d-%d points\n",
+            minimum(length.(strips)), maximum(length.(strips)), minimum(nband), maximum(nband))
+    @printf("  Root station: %d of %d  -> left half-wing %d stations, right half-wing %d stations\n",
+            j0, N_SPAN_STATIONS, j0, N_SPAN_STATIONS - j0 + 1)
+
+    n = N_SPAN_STATIONS
+    gap = MIN_STATION_GAP_FRACTION * ds
+
+    # ======================= PASS 1: raw station geometry ====================
+    # Nothing in this pass can abort on measured data: every station of every
+    # frame gets a value; gaps are bridged from the nearest valid points.
+    Cs  = zeros(nf, n, 3); LEs = zeros(nf, n, 3); TEs = zeros(nf, n, 3)
+    nvalid = zeros(Int, nf, n)
+    reach  = zeros(nf, n)
+    for k in 1:nf
+        span_k, chord_k, z_k = to_vlm(Float64.(cx[:, k]), Float64.(cy[:, k]), Float64.(cz[:, k]))
+        P = ii -> hcat(chord_k[ii], span_k[ii], z_k[ii])        # FLOWVLM global (x, y, z)
+        for j in 1:n
+            nvalid[k, j] = count(i -> valid[i, k], strips[j])
+            # Local deformation fit: current position ~ affine in reference (span, chord),
+            # using every valid point within one station spacing; if points are missing
+            # (DIC dropout) keep adding the nearest valid points until the fit has
+            # >= FIT_MIN_POINTS points spanning >= 3 station spacings.
+            use = Int[]
+            su_min, su_max = Inf, -Inf
+            for i in nbrs[j]
+                valid[i, k] || continue
+                if length(use) >= FIT_MIN_POINTS && abs(sref[i] - stations[j]) > ds &&
+                   (su_max - su_min) >= 3 * ds
+                    break
+                end
+                push!(use, i)
+                su_min = min(su_min, sref[i]); su_max = max(su_max, sref[i])
+            end
+            length(use) >= FIT_MIN_POINTS || error(
+                "Frame $(frame_ids[k]) has fewer than $(FIT_MIN_POINTS) valid points on the whole wing.")
+            reach[k, j] = maximum(abs.(sref[use] .- stations[j]))
+            G  = hcat(ones(length(use)), sref[use] .- stations[j], cref[use] .- cmid[j])
+            Pu = P(use)
+            coef = G \ Pu                                       # 3x3: [origin; d/ds; d/dc]
+            # Robust pass: drop mis-correlated subsets (residual far above median), refit.
+            r = sqrt.(vec(sum((G * coef .- Pu).^2; dims=2)))
+            rmed = median(r)
+            keep = r .<= max(rmed + 3 * 1.4826 * median(abs.(r .- rmed)), 0.5e-3)
+            if count(keep) >= FIT_MIN_POINTS && !all(keep)
+                coef = G[keep, :] \ Pu[keep, :]
+            end
+            Cs[k, j, :]  = coef[1, :]                            # material point at (s_j, c_mid)
+            LEs[k, j, :] = coef[1, :] .+ coef[3, :] .* (cle[j] - cmid[j])
+            TEs[k, j, :] = coef[1, :] .+ coef[3, :] .* (cte[j] - cmid[j])
+        end
+    end
+
+    # ======================= PASS 2: temporal de-spiking =====================
+    # A running median in time leaves smooth/monotone motion unchanged and
+    # removes single-frame glitches (mis-correlated DIC patches). A station whose
+    # point or edges jump more than DESPIKE_MM from the median is replaced.
+    despiked = falses(nf, n)
+    if DESPIKE_WINDOW >= 3 && nf >= DESPIKE_WINDOW
+        for j in 1:n
+            medC  = hcat([running_median(Cs[:, j, d],  DESPIKE_WINDOW) for d in 1:3]...)
+            medLE = hcat([running_median(LEs[:, j, d], DESPIKE_WINDOW) for d in 1:3]...)
+            medTE = hcat([running_median(TEs[:, j, d], DESPIKE_WINDOW) for d in 1:3]...)
+            for k in 1:nf
+                dev = max(maximum(abs.(Cs[k, j, :]  .- medC[k, :])),
+                          maximum(abs.(LEs[k, j, :] .- medLE[k, :])),
+                          maximum(abs.(TEs[k, j, :] .- medTE[k, :])))
+                if dev > DESPIKE_MM * 1.0e-3
+                    Cs[k, j, :] = medC[k, :]; LEs[k, j, :] = medLE[k, :]; TEs[k, j, :] = medTE[k, :]
+                    despiked[k, j] = true
+                end
+            end
+        end
+    end
+
+    # ======================= PASS 3: half-wing lattices ======================
+    frames = Vector{Any}(undef, nf)
+    order_fix = zeros(nf, n)
+    big_fix_frames = Int[]; reversed_frames = Int[]; far_fill_frames = Int[]
+    diag_io = nothing
+    if SAVE_EDGE_DIAGNOSTICS
+        mkpath(SAVE_PATH)
+        diag_io = open(joinpath(SAVE_PATH, RUN_NAME * "_edges.csv"), "w")
+        println(diag_io, "frame,station,half,y_local,y,x_le,y_le,z_le,x_te,y_te,z_te," *
+                         "n_valid,fit_reach,despiked,order_fix")
+    end
+    max_edge_speed = 0.0
+
+    for k in 1:nf
+        C = Cs[k, :, :]; LE = LEs[k, :, :]; TE = TEs[k, :, :]
+
+        # Half-wing frames: x along the root chord, y along each half's mean span line.
+        ex = TE[j0, :] .- LE[j0, :]
+        norm(ex) > 1.0e-6 || error("Frame $(frame_ids[k]): degenerate root chord.")
+        ex = ex ./ norm(ex)
+        O  = LE[j0, :] .+ dot(C[j0, :] .- LE[j0, :], ex) .* ex  # on the root chord line
+
+        halves = Any[]
+        for (name, js) in (("left", collect(1:j0)), ("right", collect(j0:n)))
+            others = [j for j in js if j != j0]
+            R = C[others, :] .- O'
+            E = eigen(Symmetric(R' * R))
+            ey = E.vectors[:, argmax(E.values)]
+            ey[2] < 0 && (ey = -ey)                             # +y toward right in both halves
+            ey = ey .- dot(ey, ex) .* ex
+            ey = ey ./ norm(ey)
+            ez = cross(ex, ey)
+            Oaxis = permutedims(hcat(ex, ey, ez))               # rows = local unit vectors
+            loc = p -> Oaxis * (p .- O)
+
+            d0 = loc(C[j0, :])[2]
+            yl = [j == j0 ? 0.0 : loc(C[j, :])[2] - d0 for j in js]
+            lle = [loc(LE[j, :]) for j in js]
+            lte = [loc(TE[j, :]) for j in js]
+
+            # FLOWVLM needs strictly increasing local y. Apply the smallest
+            # least-squares correction that restores order with a minimum gap
+            # (root fixed). Never aborts; large corrections are reported.
+            if any(diff(yl) .< gap)
+                wts = ones(length(js)); broot = findfirst(==(j0), js); wts[broot] = 1.0e12
+                yfix = pav_min_gap(yl, wts, gap)
+                yfix[broot] = 0.0
+                for (b, j) in enumerate(js)
+                    order_fix[k, j] = max(order_fix[k, j], abs(yfix[b] - yl[b]))
+                end
+                yl = yfix
+            end
+
+            xle = [l[1] for l in lle]; zle = [l[3] for l in lle]
+            xte = [l[1] for l in lte]; zte = [l[3] for l in lte]
+            if !all((xte .- xle) .> 1.0e-6)
+                k == 1 && error("Frame $(frame_ids[k]) ($(name) half): chords point the wrong way in the " *
+                                "first frame -- check CHORD_SIGN and the CSV coordinate convention.")
+                push!(reversed_frames, frame_ids[k])            # >90 deg twist: allowed, reported
+            end
+            flap = atand(abs(ey[3]), ey[2])
+            push!(halves, (O=copy(O), Oaxis=Oaxis, flap=flap, js=js,
+                           edges=(span=yl, xle=xle, zle=zle, xte=xte, zte=zte)))
+        end
+        left, right = halves
+
+        maximum(order_fix[k, :]) > REPORT_ORDER_FIX_MM * 1.0e-3 && push!(big_fix_frames, frame_ids[k])
+        fill_r = [reach[k, j] for j in 1:n if nvalid[k, j] < 3]
+        (!isempty(fill_r) && maximum(fill_r) > MAX_FILL_REACH_MM * 1.0e-3) && push!(far_fill_frames, frame_ids[k])
+
+        frames[k] = (span=C[:, 2], xle=LE[:, 1], zle=LE[:, 3], xte=TE[:, 1], zte=TE[:, 3],
+                     C=C, LE=LE, TE=TE, left=left, right=right)
+
+        if diag_io !== nothing
+            for (hname, h) in (("L", left), ("R", right)), (b, j) in enumerate(h.js)
+                (hname == "R" && j == j0) && continue           # root written once (left)
+                @printf(diag_io, "%d,%d,%s,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%.6e,%d,%.6e,%d,%.6e\n",
+                        frame_ids[k], j, hname, h.edges.span[b], C[j, 2],
+                        LE[j, 1], LE[j, 2], LE[j, 3], TE[j, 1], TE[j, 2], TE[j, 3],
+                        nvalid[k, j], reach[k, j], Int(despiked[k, j]), order_fix[k, j])
+            end
+        end
+
+        if k > 1
+            p = frames[k - 1]
+            dle = sqrt.(vec(sum((LE .- p.LE).^2; dims=2)))
+            dte = sqrt.(vec(sum((TE .- p.TE).^2; dims=2)))
+            max_edge_speed = max(max_edge_speed, maximum(dle) / dt, maximum(dte) / dt)
+        end
+        if k == 1 || k % 100 == 0 || k == nf
+            @printf("  Frame %d: mean flap L/R = %5.1f / %5.1f deg, tip LE height L/R = %+.1f / %+.1f mm\n",
+                    frame_ids[k], left.flap, right.flap, 1e3 * LE[1, 3], 1e3 * LE[end, 3])
+        end
+    end
+    diag_io !== nothing && close(diag_io)
+
+    # ======================= Data-quality report =============================
+    show_ids(v) = isempty(v) ? "none" : join(unique(v)[1:min(end, 15)], ", ") * (length(unique(v)) > 15 ? ", ..." : "")
+    println("  ---- measured-geometry quality report ----")
+    @printf("  Frames with DIC gaps bridged: %d of %d (largest bridge %.1f mm)\n",
+            count(k -> any(nvalid[k, :] .< 3), 1:nf), nf,
+            1e3 * maximum([nvalid[k, j] < 3 ? reach[k, j] : 0.0 for k in 1:nf, j in 1:n]))
+    @printf("  Station positions de-spiked in time: %d (in %d frames)\n",
+            count(despiked), count(k -> any(despiked[k, :]), 1:nf))
+    @printf("  Station-order corrections: %d frames, largest %.2f mm\n",
+            count(k -> any(order_fix[k, :] .> 0), 1:nf), 1e3 * maximum(order_fix))
+    println("  Frames with order correction > $(REPORT_ORDER_FIX_MM) mm: ", show_ids(big_fix_frames))
+    println("  Frames bridging > $(MAX_FILL_REACH_MM) mm of missing span: ", show_ids(far_fill_frames))
+    println("  Frames with a chord twisted past 90 deg: ", show_ids(reversed_frames))
+    (isempty(big_fix_frames) && isempty(far_fill_frames)) || @warn(
+        "Some frames needed large geometric corrections (listed above). The run continues; " *
+        "inspect those frames with csv_viz.py and the _edges.csv columns despiked/order_fix/fit_reach.")
+    @printf("  Max LE/TE speed between frames: %.3f m/s (U_INF = %.3f m/s)\n", max_edge_speed, U_INF)
+    max_edge_speed > 20 * max(U_INF, 1.0) && @warn(
+        "Edge speeds look very high relative to U_INF -- check CAMERA_FPS / FRAME_STRIDE.")
+    return frames
 end
 
 "Find every expected frame and return filenames in numerical frame order."
@@ -302,9 +653,66 @@ function update_vlm_wing_geometry!(destination, edges)
     return destination
 end
 
+# FLOWVLM frame convention, detected on first use: `nothing` = not yet checked,
+# false = pass Oaxis as is (rows = local unit vectors), true = pass its transpose.
+const OAXIS_TRANSPOSE = Ref{Union{Nothing,Bool}}(nothing)
+
+"""
+Place a half-wing (geometry stored in its local frame) at origin `O` with local
+unit vectors as the rows of `Oaxis`. On the first call the convention FLOWVLM
+uses for `setcoordsystem` is verified against the control points, so a
+convention mismatch can never silently produce a mirrored/rotated wing.
+"""
+function set_half_frame!(wing, O::Vector{Float64}, Oaxis::Matrix{Float64})
+    if OAXIS_TRANSPOSE[] === nothing
+        for tr in (false, true)
+            vlm.setcoordsystem(wing, O, tr ? Matrix(permutedims(Oaxis)) : Oaxis)
+            ok = true
+            for i in unique([1, vlm.get_m(wing)])
+                local_cp = [wing._xm[i], wing._ym[i], wing._zm[i]]
+                expected = O .+ permutedims(Oaxis) * local_cp     # local -> global
+                got = vlm.getControlPoint(wing, i)
+                norm(got .- expected) <= 1.0e-9 * (1 + norm(expected)) || (ok = false)
+            end
+            if ok
+                OAXIS_TRANSPOSE[] = tr
+                println("  FLOWVLM frame convention verified (Oaxis passed ",
+                        tr ? "transposed" : "as rows", ").")
+                return wing
+            end
+        end
+        error("Could not reproduce FLOWVLM's local->global transform for the half-wing frames. " *
+              "This FLOWVLM version may store geometry differently; the half-wing approach " *
+              "needs adapting to it.")
+    end
+    vlm.setcoordsystem(wing, O, OAXIS_TRANSPOSE[] ? Matrix(permutedims(Oaxis)) : Oaxis)
+    return wing
+end
+
 # =============================================================================
 # MAIN SIMULATION
 # =============================================================================
+
+"""
+Flapping period (in loaded time steps) from the autocorrelation of a signal,
+taken as the highest autocorrelation peak after its first zero crossing.
+Returns `nothing` if the signal is too short or not clearly periodic.
+"""
+function estimate_period(sig::Vector{Float64}; min_peak::Float64=0.3)
+    n = length(sig)
+    n >= 8 || return nothing
+    x = sig .- mean(sig)
+    denom = sum(abs2, x)
+    denom > 0 || return nothing
+    r = [sum(x[1:n-L] .* x[1+L:n]) / denom for L in 1:(n ÷ 2)]
+    z = findfirst(<(0), r)
+    z === nothing && return nothing
+    seg = r[z:end]
+    isempty(seg) && return nothing
+    i = argmax(seg)
+    seg[i] >= min_peak || return nothing
+    return z - 1 + i
+end
 
 function main()
     println("="^78)
@@ -312,24 +720,50 @@ function main()
     println("="^78)
 
     isfinite(CAMERA_FPS) && CAMERA_FPS > 0 || error("CAMERA_FPS must be positive.")
-    frame_files = find_frame_files(FRAME_DIR)
-    nframes = length(frame_files)
-    nsteps = nframes - 1
-    ttot = nsteps / CAMERA_FPS
-    dt = 1.0 / CAMERA_FPS
+    FRAME_STRIDE >= 1 || error("FRAME_STRIDE must be >= 1.")
+    0 < SIM_FRACTION <= 1 || error("SIM_FRACTION must be in (0, 1].")
+    all_files = find_frame_files(FRAME_DIR)
+    n_sim = SIM_MAX_FRAMES === nothing ? ceil(Int, SIM_FRACTION * length(all_files)) :
+                                         min(Int(SIM_MAX_FRAMES), length(all_files))
+    frame_files = all_files[1:n_sim][1:FRAME_STRIDE:end]
+    frame_ids = [parse(Int, match(FRAME_REGEX, basename(f)).captures[1]) for f in frame_files]
+    length(frame_files) >= 2 || error("Need at least two frames after applying SIM_FRACTION/FRAME_STRIDE.")
+    dt = FRAME_STRIDE / CAMERA_FPS
 
-    println("Reading $(nframes) CSV frames...")
-    println("Frame interval: $(dt) s; total record duration: $(ttot) s")
+    println("Using frames $(frame_ids[1])-$(frame_ids[end]) of $(length(all_files)) " *
+            "($(round(100 * n_sim / length(all_files); digits=1))% of the record), every $(FRAME_STRIDE) frame(s)")
+    println("Time step: $(dt) s  [CAMERA_FPS = $(CAMERA_FPS)]")
 
-    # Only the reduced edge curves are retained in memory, not the raw CSVs.
-    measured_frames = Vector{Any}(undef, nframes)
-    for i in eachindex(frame_files)
-        frame_id = FIRST_FRAME_ID + i - 1
-        measured_frames[i] = extract_wing_edges(frame_files[i]; frame_id=frame_id)
-        if i == 1 || i % 100 == 0 || i == nframes
-            @printf("  Processed frame %d / %d\n", i, nframes)
+    # Current geometry of every frame = reference X,Y,Z + displacement U,V,W,
+    # reduced to LE/TE curves of fixed material strips.
+    measured_frames = load_measured_kinematics(frame_files, frame_ids; dt=dt)
+
+    # Flapping period from the mean wing-tip height; trim to whole cycles.
+    tip_z = [0.5 * (f.zle[1] + f.zle[end]) for f in measured_frames]
+    period = estimate_period(tip_z)
+    if period === nothing
+        @warn("Could not detect a clear flapping period in the loaded frames " *
+              "(fewer than ~2 cycles?). Running all loaded frames; consider a larger SIM_FRACTION.")
+    else
+        T_flap = period * dt
+        @printf("  Flapping period: %d steps = %d camera frames = %.5f s  (f = %.3f Hz)\n",
+                period, period * FRAME_STRIDE, T_flap, 1 / T_flap)
+        ncycles = (length(measured_frames) - 1) ÷ period
+        if TRIM_TO_WHOLE_CYCLES && ncycles >= 1
+            keep = 1 + ncycles * period
+            resize!(measured_frames, keep)
+            resize!(frame_ids, keep)
+            @printf("  Trimmed to %d whole cycle(s): frames %d-%d (%d steps)\n",
+                    ncycles, frame_ids[1], frame_ids[end], keep - 1)
+        else
+            @printf("  Loaded frames cover %.2f cycles\n", (length(measured_frames) - 1) / period)
         end
     end
+
+    nframes = length(measured_frames)
+    nsteps = nframes - 1
+    ttot = nsteps * dt
+    @printf("  Simulated duration: %.5f s  (%d steps)\n", ttot, nsteps)
 
     first_edges = measured_frames[1]
     span = first_edges.span
@@ -344,18 +778,29 @@ function main()
     @printf("  Mean chord:  %.5f m\n", mean_chord)
     @printf("  Median chord:%.5f m\n", median_chord)
     @printf("  VLM panels:  %d\n", N_SPAN_STATIONS - 1)
+    if period !== nothing
+        kred = pi * (1 / (period * dt)) * median_chord / max(U_INF, 1.0e-12)
+        @printf("  Reduced frequency k = pi*f*c/U_INF (median chord): %.3f\n", kred)
+    end
 
-    # Build one full-span wing. The supplied sample's X range crosses zero,
-    # which is treated as one continuous left-to-right span.
-    wing = build_vlm_wing(first_edges)
+    # Two half-wings that share the root chord. Each has its own coordinate
+    # frame, tilted every frame to that half's mean flap angle, so its chords
+    # stay ordered along its own span axis even when the wing flaps steeply.
+    f1 = measured_frames[1]
+    wingL = build_vlm_wing(f1.left.edges)
+    wingR = build_vlm_wing(f1.right.edges)
+    set_half_frame!(wingL, f1.left.O,  f1.left.Oaxis)
+    set_half_frame!(wingR, f1.right.O, f1.right.Oaxis)
 
-    # The same Wing object is registered in the aerodynamic system and the
-    # (identity) tilting system. The callback changes the Wing in place.
+    # The same Wing objects are registered in the aerodynamic system and the
+    # (identity) tilting system. The callback changes them in place.
     system = vlm.WingSystem()
-    vlm.addwing(system, "MeasuredWing", wing)
+    vlm.addwing(system, "LeftWing",  wingL)
+    vlm.addwing(system, "RightWing", wingR)
 
     tilt_system = vlm.WingSystem()
-    vlm.addwing(tilt_system, "MeasuredWing", wing)
+    vlm.addwing(tilt_system, "LeftWing",  wingL)
+    vlm.addwing(tilt_system, "RightWing", wingR)
 
     Vinf(X, t) = U_INF .* [cosd(AOA_DEG), 0.0, sind(AOA_DEG)]
     vlm.setVinf(system, Vinf)
@@ -380,10 +825,23 @@ function main()
             "FLOWUnsteady requested more geometry updates than CSV frames. " *
             "Do not call plot_maneuver() on this callback-driven maneuver."
         )
-        update_vlm_wing_geometry!(wing, measured_frames[k])
+        fk = measured_frames[k]
+        if k > 1
+            # FLOWUnsteady must keep each half-wing's frame between steps.
+            pk = measured_frames[k - 1]
+            for (w, h) in ((wingL, pk.left), (wingR, pk.right))
+                norm(w.O .- h.O) < 1.0e-9 || error(
+                    "The half-wing frame origin changed outside the callback before frame $k; " *
+                    "FLOWUnsteady is overriding per-wing frames in this version.")
+            end
+        end
+        update_vlm_wing_geometry!(wingL, fk.left.edges)
+        update_vlm_wing_geometry!(wingR, fk.right.edges)
+        set_half_frame!(wingL, fk.left.O,  fk.left.Oaxis)
+        set_half_frame!(wingR, fk.right.O, fk.right.Oaxis)
         if k == 1 || k % 100 == 0 || k == nframes
-            @printf("  Applied measured geometry: frame %d / %d (t/T=%.6f)\n",
-                    k, nframes, t_normalized)
+            @printf("  Applied measured geometry: frame %d / %d (t/T=%.6f), flap L/R %.1f / %.1f deg\n",
+                    k, nframes, t_normalized, fk.left.flap, fk.right.flap)
         end
         return [0.0, 0.0, 0.0]   # no synthetic rigid-body rotation
     end
