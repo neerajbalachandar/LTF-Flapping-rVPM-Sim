@@ -4,3 +4,5 @@ results_LEV/
 Results_CSV_Flapping/
 flapping_wing.mp4
 figures/*.mp4
+.venv/
+__pycache__/
